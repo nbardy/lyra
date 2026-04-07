@@ -16,9 +16,7 @@
 import math
 from typing import Any, Callable, Dict, List, Mapping, Optional, Tuple, Union
 
-import amp_C
 import torch
-from apex.multi_tensor_apply import multi_tensor_applier
 from einops import rearrange
 from megatron.core import parallel_state
 from torch import Tensor
@@ -34,13 +32,33 @@ from cosmos_predict1.diffusion.training.models.model_image import DiffusionModel
 from cosmos_predict1.diffusion.training.models.model_image import diffusion_fsdp_class_decorator
 from cosmos_predict1.utils import distributed, log, misc
 
-l2_norm_impl = amp_C.multi_tensor_l2norm
-multi_tensor_scale_impl = amp_C.multi_tensor_scale
+try:
+    import amp_C
+    from apex.multi_tensor_apply import multi_tensor_applier
+except ImportError:
+    amp_C = None
+    multi_tensor_applier = None
+
+if amp_C is not None:
+    l2_norm_impl = amp_C.multi_tensor_l2norm
+    multi_tensor_scale_impl = amp_C.multi_tensor_scale
+else:
+    l2_norm_impl = None
+    multi_tensor_scale_impl = None
 
 # key to check if the video data is normalized or image data is converted to video data
 # to avoid apply normalization or augment image dimension multiple times
 # It is due to we do not have normalization and augment image dimension in the dataloader and move it to the model
 IS_PREPROCESSED_KEY = "is_preprocessed"
+
+
+def _require_apex_cuda_extensions() -> None:
+    if amp_C is not None and multi_tensor_applier is not None:
+        return
+    raise RuntimeError(
+        "Apex CUDA extensions are required for Cosmos training gradient utilities, "
+        "but Apex is not installed. Inference paths can run without Apex."
+    )
 
 
 def robust_broadcast(tensor: torch.Tensor, src: int, pg, is_check_shape: bool = False) -> torch.Tensor:
@@ -484,6 +502,7 @@ class DiffusionModel(ImageModel):
         norm_type: Union[int, float] = 2,
         filter_fn: Callable[[str, torch.nn.Parameter], bool] | None = None,
     ) -> float:
+        _require_apex_cuda_extensions()
         """Calculate the norm of gradients, handling model parallel parameters.
 
         This function is adapted from torch.nn.utils.clip_grad.clip_grad_norm_
@@ -570,6 +589,7 @@ class DiffusionModel(ImageModel):
         return total_norm
 
     def clip_grad_norm_(self, max_norm: float):
+        _require_apex_cuda_extensions()
         """
         This function performs gradient clipping to prevent exploding gradients.
         It calculates the total norm of the gradients, and if it exceeds the

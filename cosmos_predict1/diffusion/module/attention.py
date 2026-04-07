@@ -13,6 +13,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import os
 from typing import List, Optional
 
 import numpy as np
@@ -20,8 +21,14 @@ import torch
 import transformer_engine as te
 from einops import rearrange
 from torch import nn
+from torch.nn.attention import SDPBackend, sdpa_kernel
 from torch.utils.checkpoint import checkpoint
 from transformer_engine.pytorch.attention import DotProductAttention, apply_rotary_pos_emb
+
+try:
+    from flash_attn.cute import flash_attn_func as flash_attn4_func
+except Exception:
+    flash_attn4_func = None
 
 # ---------------------- Feed Forward Network -----------------------
 
@@ -138,6 +145,24 @@ class BaseAttentionOp(nn.Module):
         super().__init__()
 
 
+def _normalize_attention_backend(name: str) -> str:
+    normalized = name.strip().lower().replace("_", "-")
+    aliases = {
+        "te": "transformer-engine",
+        "transformer-engine": "transformer-engine",
+        "transformerengine": "transformer-engine",
+        "transformer_engine": "transformer-engine",
+        "torch": "torch",
+        "sdpa": "torch",
+        "flash-attn-4": "flash-attn-4",
+        "flashattn4": "flash-attn-4",
+        "flash-attn4": "flash-attn-4",
+        "flash-attn-v4": "flash-attn-4",
+        "flash4": "flash-attn-4",
+    }
+    return aliases.get(normalized, normalized)
+
+
 class Attention(nn.Module):
     """
     Generalized attention impl.
@@ -201,8 +226,11 @@ class Attention(nn.Module):
         else:
             raise ValueError(f"Normalization mode {self.qkv_norm_mode} not found, only support 'per_head'")
 
-        self.backend = backend
+        backend_override = os.environ.get("GFLOW_GEN3C_ATTN_BACKEND", "").strip()
+        self.backend = _normalize_attention_backend(backend_override or backend)
         self.tp_size = 1  # TP is not included in this Attention implementation.
+        self.sdpa_only_flash = os.environ.get("GFLOW_SDPA_ONLY_FLASH", "0") == "1"
+        self._logged_backend = False
 
         self.to_q = nn.Sequential(
             nn.Linear(query_dim, inner_dim, bias=qkv_bias),
@@ -224,7 +252,7 @@ class Attention(nn.Module):
 
         if attn_op:  # use what is given
             self.attn_op = attn_op
-        elif self.backend == "transformer_engine":
+        elif self.backend == "transformer-engine":
             self.attn_op: BaseAttentionOp = DotProductAttention(
                 self.heads,
                 self.dim_head,
@@ -238,8 +266,10 @@ class Attention(nn.Module):
             )
         elif self.backend == "torch":
             self.attn_op = torch.nn.functional.scaled_dot_product_attention
+        elif self.backend == "flash-attn-4":
+            self.attn_op = None
         else:
-            raise ValueError(f"Backend {backend} not found")
+            raise ValueError(f"Backend {self.backend} not found")
         self.query_dim = query_dim
         self.context_dim = context_dim
         self.inner_dim = inner_dim
@@ -280,7 +310,14 @@ class Attention(nn.Module):
         return q, k, v
 
     def cal_attn(self, q, k, v, mask=None):
-        if self.backend == "transformer_engine":
+        if not self._logged_backend:
+            print(
+                f"[gflow_attn] backend={self.backend} "
+                f"sdpa_only_flash={self.sdpa_only_flash} "
+                f"q_shape={tuple(q.shape)}"
+            )
+            self._logged_backend = True
+        if self.backend == "transformer-engine":
             seq_dim = self.qkv_format.index("s")
             assert (
                 q.shape[seq_dim] > 1 and k.shape[seq_dim] > 1
@@ -291,8 +328,31 @@ class Attention(nn.Module):
             q = rearrange(q, "s b h d -> b h s d")
             k = rearrange(k, "s b h d -> b h s d")
             v = rearrange(v, "s b h d -> b h s d")
-            out = self.attn_op(q, k, v)  # [B, Mq, H, V]
+            if self.sdpa_only_flash:
+                with sdpa_kernel([SDPBackend.FLASH_ATTENTION]):
+                    out = self.attn_op(q, k, v)
+            else:
+                out = self.attn_op(q, k, v)  # [B, Mq, H, V]
             return self.to_out(rearrange(out, " b h s d -> s b (h d)"))
+        elif self.backend == "flash-attn-4":
+            if flash_attn4_func is None:
+                raise RuntimeError(
+                    "flash-attn-4 backend requested but flash_attn.cute.flash_attn_func is unavailable"
+                )
+            if mask is not None:
+                raise NotImplementedError("flash-attn-4 backend does not support explicit masks in this patch")
+            if self.qkv_format == "sbhd":
+                q = rearrange(q, "s b h d -> b s h d")
+                k = rearrange(k, "s b h d -> b s h d")
+                v = rearrange(v, "s b h d -> b s h d")
+            elif self.qkv_format != "bshd":
+                raise ValueError(f"Unsupported qkv_format for flash-attn-4 backend: {self.qkv_format}")
+            out = flash_attn4_func(q, k, v, causal=False)
+            if self.qkv_format == "sbhd":
+                out = rearrange(out, "b s h d -> s b (h d)")
+            else:
+                out = rearrange(out, "b s h d -> b s (h d)")
+            return self.to_out(out)
         else:
             raise ValueError(f"Backend {self.backend} not found")
 

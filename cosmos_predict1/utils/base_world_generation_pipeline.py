@@ -16,13 +16,20 @@
 import gc
 import os
 from abc import ABC
+from functools import lru_cache
 from typing import Any
 
 import numpy as np
 import torch
 
-from cosmos_predict1.auxiliary.guardrail.common import presets as guardrail_presets
 from cosmos_predict1.auxiliary.t5_text_encoder import CosmosT5TextEncoder, DummyT5TextEncoder
+
+
+@lru_cache(maxsize=1)
+def _guardrail_presets():
+    from cosmos_predict1.auxiliary.guardrail.common import presets as guardrail_presets
+
+    return guardrail_presets
 
 
 class BaseWorldGenerationPipeline(ABC):
@@ -135,7 +142,7 @@ class BaseWorldGenerationPipeline(ABC):
         Initializes models used for checking input prompts against safety policies.
         Models are loaded from the specified guardrail directory.
         """
-        self.text_guardrail = guardrail_presets.create_text_guardrail_runner(checkpoint_dir=self.checkpoint_dir)
+        self.text_guardrail = _guardrail_presets().create_text_guardrail_runner(checkpoint_dir=self.checkpoint_dir)
 
     def _load_video_guardrail(self):
         """Load video safety classifier models.
@@ -143,7 +150,7 @@ class BaseWorldGenerationPipeline(ABC):
         Initializes models used for validating generated video content against
         safety policies. Models are loaded from the specified guardrail directory.
         """
-        self.video_guardrail = guardrail_presets.create_video_guardrail_runner(checkpoint_dir=self.checkpoint_dir)
+        self.video_guardrail = _guardrail_presets().create_video_guardrail_runner(checkpoint_dir=self.checkpoint_dir)
 
     def _offload_network(self):
         if self.model.model:
@@ -227,7 +234,7 @@ class BaseWorldGenerationPipeline(ABC):
         Returns:
             bool: True if prompt passes all safety checks, False otherwise
         """
-        return guardrail_presets.run_text_guardrail(prompt, self.text_guardrail)
+        return _guardrail_presets().run_text_guardrail(prompt, self.text_guardrail)
 
     def _run_guardrail_on_prompt_with_offload(self, prompt: str) -> bool:
         """Check prompt safety with memory management.
@@ -261,7 +268,7 @@ class BaseWorldGenerationPipeline(ABC):
         Returns:
             np.ndarray: Processed video if safe, None if unsafe
         """
-        return guardrail_presets.run_video_guardrail(video, self.video_guardrail)
+        return _guardrail_presets().run_video_guardrail(video, self.video_guardrail)
 
     def _run_guardrail_on_video_with_offload(self, video: np.ndarray) -> np.ndarray | None:
         """Check if generated video meets safety requirements.

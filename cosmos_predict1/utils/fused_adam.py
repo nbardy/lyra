@@ -14,7 +14,11 @@
 # limitations under the License.
 
 import torch
-from apex.multi_tensor_apply import multi_tensor_applier
+
+try:
+    from apex.multi_tensor_apply import multi_tensor_applier
+except ImportError:
+    multi_tensor_applier = None
 
 from cosmos_predict1.utils import distributed, log
 
@@ -98,6 +102,11 @@ class FusedAdam(torch.optim.Optimizer):
             raise RuntimeError("FusedAdam does not support the AMSGrad variant.")
         if master_weights and not capturable:
             raise RuntimeError("Master weights is currently only supported with the capturable version.")
+        if multi_tensor_applier is None:
+            raise RuntimeError(
+                "Apex CUDA extensions are required for FusedAdam, but Apex is not installed. "
+                "Inference paths can run without Apex."
+            )
         # If the optimizer is capturable then LR should be a tensor (on GPU)
         log.warning(f"FusedAdam master_weights: {master_weights} capturable: {capturable}")
         lr = torch.tensor(lr, dtype=torch.float32) if capturable else lr

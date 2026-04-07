@@ -47,8 +47,134 @@ GEN3C_Cosmos_7B: LazyDict = LazyDict(
     )
 )
 
+GEN3C_Cosmos_7B_4gpu_80gb: LazyDict = LazyDict(
+    dict(
+        defaults=[
+            "/experiment/GEN3C_Cosmos_7B",
+        ],
+        job=dict(name="GEN3C_Cosmos_7B_4gpu_80gb"),
+        model=dict(
+            latent_shape=[
+                16,
+                16,
+                48,
+                48,
+            ],
+            tokenizer=dict(
+                video_vae=dict(pixel_chunk_duration=121, spatial_resolution="384"),
+            ),
+        ),
+    )
+)
+
+GEN3C_Cosmos_7B_384_t121: LazyDict = LazyDict(
+    dict(
+        defaults=[
+            "/experiment/GEN3C_Cosmos_7B",
+        ],
+        job=dict(name="GEN3C_Cosmos_7B_384_t121"),
+        model=dict(
+            latent_shape=[
+                16,
+                16,
+                48,
+                48,
+            ],
+            tokenizer=dict(
+                video_vae=dict(pixel_chunk_duration=121, spatial_resolution="384"),
+            ),
+        ),
+    )
+)
+
+GEN3C_Cosmos_7B_8gpu_40gb: LazyDict = LazyDict(
+    dict(
+        defaults=[
+            "/experiment/GEN3C_Cosmos_7B",
+        ],
+        job=dict(name="GEN3C_Cosmos_7B_8gpu_40gb"),
+        model=dict(
+            latent_shape=[
+                16,
+                16,
+                48,
+                48,
+            ],
+            tokenizer=dict(
+                video_vae=dict(pixel_chunk_duration=25, spatial_resolution="384"),
+            ),
+        ),
+    )
+)
+
+GEN3C_Cosmos_7B_384_t25: LazyDict = LazyDict(
+    dict(
+        defaults=[
+            "/experiment/GEN3C_Cosmos_7B",
+        ],
+        job=dict(name="GEN3C_Cosmos_7B_384_t25"),
+        model=dict(
+            latent_shape=[
+                16,
+                16,
+                48,
+                48,
+            ],
+            tokenizer=dict(
+                video_vae=dict(pixel_chunk_duration=25, spatial_resolution="384"),
+            ),
+        ),
+    )
+)
+
+GEN3C_Cosmos_7B_4gpu_40gb: LazyDict = LazyDict(
+    dict(
+        defaults=[
+            "/experiment/GEN3C_Cosmos_7B",
+        ],
+        job=dict(name="GEN3C_Cosmos_7B_4gpu_40gb"),
+        model=dict(
+            latent_shape=[
+                16,
+                16,
+                24,
+                24,
+            ],
+            tokenizer=dict(
+                video_vae=dict(pixel_chunk_duration=25, spatial_resolution="384"),
+            ),
+        ),
+    )
+)
+
+GEN3C_Cosmos_7B_24x24_t25: LazyDict = LazyDict(
+    dict(
+        defaults=[
+            "/experiment/GEN3C_Cosmos_7B",
+        ],
+        job=dict(name="GEN3C_Cosmos_7B_24x24_t25"),
+        model=dict(
+            latent_shape=[
+                16,
+                16,
+                24,
+                24,
+            ],
+            tokenizer=dict(
+                video_vae=dict(pixel_chunk_duration=25, spatial_resolution="384"),
+            ),
+        ),
+    )
+)
+
 cs = ConfigStore.instance()
 for _item in [
     GEN3C_Cosmos_7B,
+    GEN3C_Cosmos_7B_4gpu_80gb,
+    GEN3C_Cosmos_7B_384_t121,
+    GEN3C_Cosmos_7B_8gpu_40gb,
+    GEN3C_Cosmos_7B_384_t25,
+    GEN3C_Cosmos_7B_4gpu_40gb,
+    GEN3C_Cosmos_7B_24x24_t25,
 ]:
     cs.store(group="experiment", package="_global_", name=_item["job"]["name"], node=_item)

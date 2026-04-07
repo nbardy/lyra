@@ -82,14 +82,15 @@ class DiffusionGen3CModel(DiffusionV2WModel):
         else:
             condition, uncondition = self.conditioner.get_condition_uncondition(data_batch)
 
-        # encode warped frames
-        condition_state, condition_state_mask = (
-            data_batch["condition_state"],
-            data_batch["condition_state_mask"],
-        )
-        latent_condition = self.encode_warped_frames(
-            condition_state, condition_state_mask, self.tensor_kwargs["dtype"]
-        )
+        latent_condition = data_batch.get("condition_video_pose_latent")
+        if latent_condition is None:
+            condition_state, condition_state_mask = (
+                data_batch["condition_state"],
+                data_batch["condition_state_mask"],
+            )
+            latent_condition = self.encode_warped_frames(
+                condition_state, condition_state_mask, self.tensor_kwargs["dtype"]
+            )
 
         condition.video_cond_bool = True
         condition = self.add_condition_video_indicator_and_video_input_mask(

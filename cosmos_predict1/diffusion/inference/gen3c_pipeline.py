@@ -13,18 +13,61 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import os
 from typing import Any, Optional
 
 import torch
 
-from cosmos_predict1.diffusion.inference.inference_utils import (
-    generate_world_from_video,
-    get_video_batch,
-    load_model_by_config,
-)
+from cosmos_predict1.diffusion.inference.inference_utils import compute_num_latent_frames, get_video_batch, load_model_by_config
 from cosmos_predict1.diffusion.model.model_gen3c import DiffusionGen3CModel
 from cosmos_predict1.diffusion.inference.world_generation_pipeline import DiffusionVideo2WorldGenerationPipeline
 from cosmos_predict1.utils import log
+
+
+def _mem_debug_enabled() -> bool:
+    return os.environ.get("GFLOW_LYRA_MEM_DEBUG", "").lower() in {"1", "true", "yes", "on"}
+
+
+def _bytes_human(value: int) -> str:
+    units = ["B", "KiB", "MiB", "GiB", "TiB"]
+    size = float(value)
+    for unit in units:
+        if size < 1024 or unit == units[-1]:
+            return f"{size:.2f}{unit}"
+        size /= 1024.0
+    return f"{value}B"
+
+
+def _tensor_bytes(value: Any) -> int:
+    if not isinstance(value, torch.Tensor):
+        return 0
+    return int(value.numel() * value.element_size())
+
+
+def _log_cuda_memory(stage: str, **fields: Any) -> None:
+    if not _mem_debug_enabled() or not torch.cuda.is_available():
+        return
+    free_bytes, total_bytes = torch.cuda.mem_get_info()
+    payload = {
+        "allocated": _bytes_human(int(torch.cuda.memory_allocated())),
+        "reserved": _bytes_human(int(torch.cuda.memory_reserved())),
+        "max_allocated": _bytes_human(int(torch.cuda.max_memory_allocated())),
+        "free": _bytes_human(int(free_bytes)),
+        "total": _bytes_human(int(total_bytes)),
+    }
+    payload.update(fields)
+    rendered = " ".join(f"{key}={value}" for key, value in payload.items())
+    log.info(f"[gflow_mem] {stage} {rendered}")
+
+
+def _log_tensor(stage: str, name: str, value: Any) -> None:
+    if not _mem_debug_enabled() or not isinstance(value, torch.Tensor):
+        return
+    log.info(
+        f"[gflow_mem] {stage} {name} "
+        f"shape={tuple(value.shape)} dtype={value.dtype} device={value.device} "
+        f"bytes={_bytes_human(_tensor_bytes(value))}"
+    )
 
 class Gen3cPipeline(DiffusionVideo2WorldGenerationPipeline):
     def __init__(
@@ -32,6 +75,8 @@ class Gen3cPipeline(DiffusionVideo2WorldGenerationPipeline):
         inference_type: str,
         checkpoint_dir: str,
         checkpoint_name: str,
+        model_config_name: Optional[str] = None,
+        attention_backend: str = "transformer_engine",
         prompt_upsampler_dir: Optional[str] = None,
         enable_prompt_upsampler: bool = True,
         has_text_input: bool = True,
@@ -49,6 +94,7 @@ class Gen3cPipeline(DiffusionVideo2WorldGenerationPipeline):
         fps: int = 24,
         num_video_frames: int = 121,
         seed: int = 0,
+        latent_forward_chunk_size: int = 0,
     ):
         """Initialize diffusion world generation pipeline.
 
@@ -74,6 +120,9 @@ class Gen3cPipeline(DiffusionVideo2WorldGenerationPipeline):
             num_video_frames: Number of frames to generate
             seed: Random seed for sampling
         """
+        self.model_config_name = model_config_name
+        self.attention_backend = attention_backend
+        self.latent_forward_chunk_size = latent_forward_chunk_size
         super().__init__(
             inference_type=inference_type,
             checkpoint_dir=checkpoint_dir,
@@ -99,11 +148,37 @@ class Gen3cPipeline(DiffusionVideo2WorldGenerationPipeline):
         )
 
     def _load_model(self):
-        self.model = load_model_by_config(
-            config_job_name=self.model_name,
-            config_file="cosmos_predict1/diffusion/config/config.py",
-            model_class=DiffusionGen3CModel,
-        )
+        config_name_overrides = {
+            "Gen3C-Cosmos-7B": "GEN3C_Cosmos_7B",
+            "Gen3C-Cosmos-7B-4gpu_80gb": "GEN3C_Cosmos_7B_4gpu_80gb",
+            "Gen3C-Cosmos-7B-384-t121": "GEN3C_Cosmos_7B_384_t121",
+            "Gen3C-Cosmos-7B-8gpu_40gb": "GEN3C_Cosmos_7B_8gpu_40gb",
+            "Gen3C-Cosmos-7B-384-t25": "GEN3C_Cosmos_7B_384_t25",
+            "Gen3C-Cosmos-7B-4gpu_40gb": "GEN3C_Cosmos_7B_4gpu_40gb",
+            "Gen3C-Cosmos-7B-24x24-t25": "GEN3C_Cosmos_7B_24x24_t25",
+            "Cosmos-Predict1-7B-Video2World": "Cosmos_Predict1_Video2World_7B",
+            "Cosmos-Predict1-14B-Video2World": "Cosmos_Predict1_Video2World_14B",
+            "Cosmos-Predict1-7B-Video2World_post-trained": "Cosmos_Predict1_Video2World_7B_Post_trained",
+            "Cosmos-Predict1-7B-Video2World_post-trained-4gpu_80gb": "Cosmos_Predict1_Video2World_7B_Post_trained_4gpu_80gb",
+            "Cosmos-Predict1-7B-Video2World_post-trained-8gpu_40gb": "Cosmos_Predict1_Video2World_7B_Post_trained_8gpu_40gb",
+            "Cosmos-Predict1-7B-Video2World_post-trained-4gpu_40gb": "Cosmos_Predict1_Video2World_7B_Post_trained_4gpu_40gb",
+            "Cosmos-Predict1-7B-Video2World_post-trained-lora": "Cosmos_Predict1_Video2World_7B_Post_trained_lora",
+            "Cosmos-Predict1-14B-Video2World_post-trained": "Cosmos_Predict1_Video2World_14B_Post_trained",
+        }
+        config_job_name = config_name_overrides.get(self.model_config_name, self.model_name)
+        previous_backend = os.environ.get("GFLOW_GEN3C_ATTN_BACKEND")
+        os.environ["GFLOW_GEN3C_ATTN_BACKEND"] = self.attention_backend
+        try:
+            self.model = load_model_by_config(
+                config_job_name=config_job_name,
+                config_file="cosmos_predict1/diffusion/config/config.py",
+                model_class=DiffusionGen3CModel,
+            )
+        finally:
+            if previous_backend is None:
+                os.environ.pop("GFLOW_GEN3C_ATTN_BACKEND", None)
+            else:
+                os.environ["GFLOW_GEN3C_ATTN_BACKEND"] = previous_backend
 
     def generate(
         self,
@@ -165,6 +240,7 @@ class Gen3cPipeline(DiffusionVideo2WorldGenerationPipeline):
 
         # Generate video
         log.info("Run generation")
+        _log_cuda_memory("before_generate")
         gen_dict = self._run_model_with_offload(
             prompt_embedding,
             negative_prompt_embedding=negative_prompt_embedding,
@@ -174,6 +250,7 @@ class Gen3cPipeline(DiffusionVideo2WorldGenerationPipeline):
             return_latents=return_latents,
         )
         video = gen_dict["video"]
+        _log_cuda_memory("after_generate")
         log.info("Finish generation")
 
         if not self.disable_guardrail:
@@ -214,19 +291,83 @@ class Gen3cPipeline(DiffusionVideo2WorldGenerationPipeline):
             self._load_tokenizer()
 
         condition_latent = self._run_tokenizer_encoding(image_or_video_path)
+        _log_tensor("tokenizer", "condition_latent", condition_latent)
+        _log_cuda_memory("after_tokenizer_encode")
+
+        data_batch, state_shape = get_video_batch(
+            model=self.model,
+            prompt_embedding=prompt_embedding,
+            negative_prompt_embedding=negative_prompt_embedding,
+            height=self.height,
+            width=self.width,
+            fps=self.fps,
+            num_video_frames=self.num_video_frames,
+        )
+        num_of_latent_condition = compute_num_latent_frames(self.model, self.num_input_frames)
+        data_batch["condition_video_pose_latent"] = self.model.encode_warped_frames(
+            rendered_warp_images,
+            rendered_warp_masks,
+            self.model.tensor_kwargs["dtype"],
+        )
+        _log_tensor("warps", "condition_video_pose_latent", data_batch["condition_video_pose_latent"])
+        _log_tensor("warps", "rendered_warp_images", rendered_warp_images)
+        _log_tensor("warps", "rendered_warp_masks", rendered_warp_masks)
+        _log_cuda_memory("after_encode_warped_frames")
+        del rendered_warp_images
+        del rendered_warp_masks
+        _log_cuda_memory("after_delete_warps")
+
+        if self.offload_tokenizer:
+            # Batch/state-shape prep still needs tokenizer metadata. Once that is
+            # done, move the tokenizer/VAE off GPU for the expensive diffusion
+            # forward and reload it only for decode.
+            self._offload_tokenizer()
+            torch.cuda.empty_cache()
+            _log_cuda_memory("after_tokenizer_offload")
 
         if self.offload_network:
             self._load_network()
+            _log_cuda_memory("after_network_load")
 
-        sample = self._run_model(prompt_embedding, condition_latent, rendered_warp_images, rendered_warp_masks, negative_prompt_embedding)
+        _log_tensor("batch", "t5_text_embeddings", data_batch.get("t5_text_embeddings"))
+        _log_tensor("batch", "video", data_batch.get("video"))
+        _log_tensor("batch", "condition_video_pose_latent", data_batch.get("condition_video_pose_latent"))
+        _log_cuda_memory("before_run_model")
+
+        try:
+            if self.latent_forward_chunk_size > 0 and state_shape[1] > self.latent_forward_chunk_size:
+                sample = self._run_model_chunked(
+                    condition_latent=condition_latent,
+                    prompt_embedding=prompt_embedding,
+                    negative_prompt_embedding=negative_prompt_embedding,
+                    condition_video_pose_latent=data_batch["condition_video_pose_latent"],
+                    num_of_latent_condition=num_of_latent_condition,
+                )
+            else:
+                sample = self._run_model(
+                    condition_latent,
+                    data_batch,
+                    state_shape,
+                    num_of_latent_condition,
+                )
+        except torch.OutOfMemoryError:
+            _log_cuda_memory("oom_inside_run_model")
+            raise
 
         if return_latents:
             latents = sample
+        _log_cuda_memory("after_run_model")
 
         if self.offload_network:
             self._offload_network()
+            _log_cuda_memory("after_network_offload")
+
+        if self.offload_tokenizer:
+            self._load_tokenizer()
+            _log_cuda_memory("after_tokenizer_reload")
 
         sample = self._run_tokenizer_decoding(sample)
+        _log_cuda_memory("after_tokenizer_decode")
 
         if self.offload_tokenizer:
             self._offload_tokenizer()
@@ -236,36 +377,98 @@ class Gen3cPipeline(DiffusionVideo2WorldGenerationPipeline):
             out_dict["latents"] = latents
         return out_dict
 
+    def _run_model_chunked(
+        self,
+        *,
+        condition_latent: torch.Tensor,
+        prompt_embedding: torch.Tensor,
+        negative_prompt_embedding: Optional[torch.Tensor],
+        condition_video_pose_latent: torch.Tensor,
+        num_of_latent_condition: int,
+    ) -> torch.Tensor:
+        total_latent_t = int(condition_video_pose_latent.shape[2])
+        chunk_latent_t = int(self.latent_forward_chunk_size)
+        if total_latent_t % chunk_latent_t != 0:
+            raise ValueError(
+                f"latent_forward_chunk_size={chunk_latent_t} must divide total latent length {total_latent_t}"
+            )
+
+        sample_chunks: list[torch.Tensor] = []
+        _log_cuda_memory(
+            "before_run_model_chunked",
+            total_latent_t=total_latent_t,
+            chunk_latent_t=chunk_latent_t,
+        )
+        for chunk_index, start in enumerate(range(0, total_latent_t, chunk_latent_t)):
+            end = start + chunk_latent_t
+            chunk_num_video_frames = self.model.tokenizer.video_vae.get_pixel_num_frames(chunk_latent_t)
+            chunk_batch, chunk_state_shape = get_video_batch(
+                model=self.model,
+                prompt_embedding=prompt_embedding,
+                negative_prompt_embedding=negative_prompt_embedding,
+                height=self.height,
+                width=self.width,
+                fps=self.fps,
+                num_video_frames=chunk_num_video_frames,
+            )
+            chunk_batch["condition_video_pose_latent"] = condition_video_pose_latent[:, :, start:end].contiguous()
+            _log_tensor("chunked", f"condition_video_pose_latent_{chunk_index}", chunk_batch["condition_video_pose_latent"])
+            _log_cuda_memory(
+                "before_run_model_chunk",
+                chunk_index=chunk_index,
+                chunk_start=start,
+                chunk_end=end,
+                chunk_num_video_frames=chunk_num_video_frames,
+            )
+            chunk_sample = self._run_model(
+                condition_latent,
+                chunk_batch,
+                chunk_state_shape,
+                num_of_latent_condition,
+            )
+            sample_chunks.append(chunk_sample.cpu())
+            del chunk_sample
+            del chunk_batch
+            torch.cuda.empty_cache()
+            _log_cuda_memory(
+                "after_run_model_chunk",
+                chunk_index=chunk_index,
+                chunk_start=start,
+                chunk_end=end,
+            )
+
+        sample = torch.cat(sample_chunks, dim=2).to(device=condition_latent.device)
+        _log_tensor("chunked", "sample_concat", sample)
+        _log_cuda_memory("after_run_model_chunked")
+        return sample
+
     def _run_model(
         self,
-        embedding: torch.Tensor,
         condition_latent: torch.Tensor,
-        rendered_warp_images: torch.Tensor,
-        rendered_warp_masks: torch.Tensor,
-        negative_prompt_embedding: torch.Tensor | None = None,
+        data_batch: dict[str, Any],
+        state_shape: list[int],
+        num_of_latent_condition: int,
     ) -> Any:
-        data_batch, state_shape = get_video_batch(
-            model=self.model,
-            prompt_embedding=embedding,
-            negative_prompt_embedding=negative_prompt_embedding,
-            height=self.height,
-            width=self.width,
-            fps=self.fps,
-            num_video_frames=self.num_video_frames,
-        )
-        data_batch["condition_state"] = rendered_warp_images
-        data_batch["condition_state_mask"] = rendered_warp_masks
-        # Generate video frames
-        video = generate_world_from_video(
-            model=self.model,
-            state_shape=self.model.state_shape,
-            is_negative_prompt=True,
-            data_batch=data_batch,
+        if condition_latent.shape[2] < state_shape[1]:
+            b, c, t, h, w = condition_latent.shape
+            condition_latent = torch.cat(
+                [
+                    condition_latent,
+                    condition_latent.new_zeros(b, c, state_shape[1] - t, h, w),
+                ],
+                dim=2,
+            ).contiguous()
+
+        video = self.model.generate_samples_from_batch(
+            data_batch,
             guidance=self.guidance,
+            state_shape=state_shape,
             num_steps=self.num_steps,
+            is_negative_prompt=True,
             seed=self.seed,
             condition_latent=condition_latent,
-            num_input_frames=self.num_input_frames,
+            num_condition_t=num_of_latent_condition,
+            condition_augment_sigma=0.001,
         )
 
         return video

@@ -127,6 +127,8 @@ class DiffusionV2WModel(DiffusionT2WModel):
         if to_cp:
             xt = split_inputs_cp(x=xt, seq_dim=2, cp_group=self.net.cp_group)
 
+        use_cfg = guidance != 0
+
         for t in self.scheduler.timesteps:
             self.scheduler._init_step_index(t)
             sigma = self.scheduler.sigmas[self.scheduler.step_index].to(**self.tensor_kwargs)
@@ -140,8 +142,11 @@ class DiffusionV2WModel(DiffusionT2WModel):
             # Predict the noise residual
             t = t.to(**self.tensor_kwargs)
             net_output_cond = self.net(x=new_xt_scaled, timesteps=t, **condition.to_dict())
-            net_output_uncond = self.net(x=new_xt_scaled, timesteps=t, **uncondition.to_dict())
-            net_output = net_output_cond + guidance * (net_output_cond - net_output_uncond)
+            if use_cfg:
+                net_output_uncond = self.net(x=new_xt_scaled, timesteps=t, **uncondition.to_dict())
+                net_output = net_output_cond + guidance * (net_output_cond - net_output_uncond)
+            else:
+                net_output = net_output_cond
             # Replace indicated output with latent
             latent_unscaled = self._reverse_precondition_output(latent, xt=new_xt, sigma=sigma)
             new_output = indicator * latent_unscaled + (1 - indicator) * net_output

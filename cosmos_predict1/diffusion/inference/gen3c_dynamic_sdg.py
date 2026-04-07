@@ -35,11 +35,89 @@ import torch.nn.functional as F
 torch.enable_grad(False)
 
 
+def _mem_debug_enabled() -> bool:
+    return os.environ.get("GFLOW_LYRA_MEM_DEBUG", "").lower() in {"1", "true", "yes", "on"}
+
+
+def _bytes_human(value: int) -> str:
+    units = ["B", "KiB", "MiB", "GiB", "TiB"]
+    size = float(value)
+    for unit in units:
+        if size < 1024 or unit == units[-1]:
+            return f"{size:.2f}{unit}"
+        size /= 1024.0
+    return f"{value}B"
+
+
+def _tensor_bytes(value: torch.Tensor) -> int:
+    return int(value.numel() * value.element_size())
+
+
+def _log_tensor(stage: str, name: str, value: torch.Tensor) -> None:
+    if not _mem_debug_enabled():
+        return
+    log.info(
+        f"[gflow_mem] {stage} {name} "
+        f"shape={tuple(value.shape)} dtype={value.dtype} device={value.device} "
+        f"bytes={_bytes_human(_tensor_bytes(value))}"
+    )
+
+
+def _log_cuda_memory(stage: str) -> None:
+    if not _mem_debug_enabled() or not torch.cuda.is_available():
+        return
+    free_bytes, total_bytes = torch.cuda.mem_get_info()
+    log.info(
+        f"[gflow_mem] {stage} "
+        f"allocated={_bytes_human(int(torch.cuda.memory_allocated()))} "
+        f"reserved={_bytes_human(int(torch.cuda.memory_reserved()))} "
+        f"max_allocated={_bytes_human(int(torch.cuda.max_memory_allocated()))} "
+        f"free={_bytes_human(int(free_bytes))} "
+        f"total={_bytes_human(int(total_bytes))}"
+    )
+
+
 def parse_arguments() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Video to world generation demo script")
     # Add common arguments
     add_common_arguments(parser)
 
+    parser.add_argument(
+        "--diffusion_config_name",
+        type=str,
+        default=None,
+        choices=[
+            "Gen3C-Cosmos-7B",
+            "Gen3C-Cosmos-7B-4gpu_80gb",
+            "Gen3C-Cosmos-7B-384-t121",
+            "Gen3C-Cosmos-7B-8gpu_40gb",
+            "Gen3C-Cosmos-7B-384-t25",
+            "Gen3C-Cosmos-7B-4gpu_40gb",
+            "Gen3C-Cosmos-7B-24x24-t25",
+            "Cosmos-Predict1-7B-Video2World",
+            "Cosmos-Predict1-14B-Video2World",
+            "Cosmos-Predict1-7B-Video2World_post-trained",
+            "Cosmos-Predict1-7B-Video2World_post-trained-4gpu_80gb",
+            "Cosmos-Predict1-7B-Video2World_post-trained-8gpu_40gb",
+            "Cosmos-Predict1-7B-Video2World_post-trained-4gpu_40gb",
+            "Cosmos-Predict1-7B-Video2World_post-trained-lora",
+            "Cosmos-Predict1-14B-Video2World_post-trained",
+        ],
+        help="Optional video2world config override while keeping the same checkpoint file path.",
+    )
+    parser.add_argument(
+        "--latent_forward_chunk_size",
+        type=int,
+        default=0,
+        help="If > 0, split the post-tokenizer latent forward along time and run chunks sequentially.",
+    )
+    parser.add_argument(
+        "--attention_backend",
+        type=str,
+        default="transformer_engine",
+        choices=["transformer_engine", "torch", "flash-attn-4"],
+        help="Attention backend to use inside the diffusion transformer.",
+    )
     parser.add_argument(
         "--prompt_upsampler_dir",
         type=str,
@@ -136,9 +214,34 @@ def parse_arguments() -> argparse.Namespace:
     )
     return parser.parse_args()
 
+def _expected_pixel_chunk_duration(config_name: str | None) -> int:
+    if config_name and (
+        config_name.endswith("-8gpu_40gb")
+        or config_name.endswith("-4gpu_40gb")
+        or config_name.endswith("-384-t25")
+        or config_name.endswith("-24x24-t25")
+        or config_name.endswith("_8gpu_40gb")
+        or config_name.endswith("_4gpu_40gb")
+        or config_name.endswith("_384_t25")
+        or config_name.endswith("_24x24_t25")
+    ):
+        return 25
+    return 121
+
+
 def validate_args(args):
     assert args.num_video_frames is not None, "num_video_frames must be provided"
-    assert (args.num_video_frames - 1) % 120 == 0, "num_video_frames must be 121, 241, 361, ... (N*120+1)"
+    assert args.num_video_frames > 0, "num_video_frames must be positive"
+    expected_pixel_chunk_duration = _expected_pixel_chunk_duration(args.diffusion_config_name)
+    if expected_pixel_chunk_duration == 121 and args.num_video_frames >= 121:
+        assert (args.num_video_frames - 1) % 120 == 0, (
+            "num_video_frames must be 121, 241, 361, ... (N*120+1) for the default 121-frame config family"
+        )
+    else:
+        assert args.num_video_frames % expected_pixel_chunk_duration == 0, (
+            f"num_video_frames={args.num_video_frames} must be divisible by "
+            f"pixel_chunk_duration={expected_pixel_chunk_duration} for config {args.diffusion_config_name!r}"
+        )
 
 
 def demo(args):
@@ -184,6 +287,8 @@ def demo(args):
         inference_type=inference_type,
         checkpoint_dir=args.checkpoint_dir,
         checkpoint_name="Gen3C-Cosmos-7B",
+        model_config_name=args.diffusion_config_name,
+        attention_backend=args.attention_backend,
         prompt_upsampler_dir=args.prompt_upsampler_dir,
         enable_prompt_upsampler=not args.disable_prompt_upsampler,
         offload_network=args.offload_diffusion_transformer,
@@ -198,11 +303,12 @@ def demo(args):
         height=args.height,
         width=args.width,
         fps=args.fps,
-        num_video_frames=121,
+        num_video_frames=args.num_video_frames,
         seed=args.seed,
+        latent_forward_chunk_size=args.latent_forward_chunk_size,
     )
 
-    sample_n_frames = pipeline.model.chunk_size
+    sample_n_frames = min(pipeline.model.chunk_size, args.num_video_frames)
 
     if args.num_gpus > 1:
         pipeline.model.net.enable_context_parallel(process_group)
@@ -237,8 +343,8 @@ def demo(args):
                 ) = load_vipe_data(
                     vipe_root_or_mp4=args.vipe_path,
                     starting_frame_idx=args.vipe_starting_frame_idx,
-                    resize_hw=(720, 1280),
-                    crop_hw=(704, 1280),
+                    resize_hw=(args.height, args.width),
+                    crop_hw=(args.height, args.width),
                     num_frames=args.num_video_frames,
                 )
             else:
@@ -258,6 +364,12 @@ def demo(args):
         mask_b1hw = mask_b1hw.to(device)
         initial_w2c_b44 = initial_w2c_b44.to(device)
         intrinsics_b33 = intrinsics_b33.to(device)
+        _log_tensor("inputs", "image_bchw_float", image_bchw_float)
+        _log_tensor("inputs", "depth_b1hw", depth_b1hw)
+        _log_tensor("inputs", "mask_b1hw", mask_b1hw)
+        _log_tensor("inputs", "initial_w2c_b44", initial_w2c_b44)
+        _log_tensor("inputs", "intrinsics_b33", intrinsics_b33)
+        _log_cuda_memory("after_input_move_to_cuda")
 
         # Reverse frame order before generation
         if args.flip_supervision:
@@ -307,6 +419,9 @@ def demo(args):
             generated_intrinsics[:, 0:sample_n_frames],
             start_frame_idx=0,
         )
+        _log_tensor("warps", "rendered_warp_images", rendered_warp_images)
+        _log_tensor("warps", "rendered_warp_masks", rendered_warp_masks)
+        _log_cuda_memory("after_render_cache_initial")
 
         all_rendered_warps = []
         if args.save_buffer:
@@ -342,6 +457,9 @@ def demo(args):
                 current_segment_intrinsics,
                 start_frame_idx=start_frame_idx,
             )
+            _log_tensor("warps", "rendered_warp_images_iter", rendered_warp_images)
+            _log_tensor("warps", "rendered_warp_masks_iter", rendered_warp_masks)
+            _log_cuda_memory(f"after_render_cache_iter_{num_iter}")
 
             if args.save_buffer:
                 all_rendered_warps.append(rendered_warp_images[:, 1:].clone().cpu())

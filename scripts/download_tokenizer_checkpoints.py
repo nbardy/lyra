@@ -145,7 +145,7 @@ def main(args) -> None:
                 repo_id=repo_id, local_dir=str(local_dir), local_dir_use_symlinks=False, **download_kwargs
             )
 
-    download_guardrail_checkpoints(args.checkpoint_dir)
+    pass # download_guardrail_checkpoints(args.checkpoint_dir)
 
 
 if __name__ == "__main__":

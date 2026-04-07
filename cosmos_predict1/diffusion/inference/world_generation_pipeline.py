@@ -38,20 +38,28 @@ from cosmos_predict1.diffusion.model.model_t2w_multiview import DiffusionMultivi
 from cosmos_predict1.diffusion.model.model_v2w import DiffusionV2WModel
 from cosmos_predict1.diffusion.model.model_v2w_multiview import DiffusionMultiviewV2WModel
 from cosmos_predict1.diffusion.model.model_world_interpolator import DiffusionWorldInterpolatorWModel
-from cosmos_predict1.diffusion.prompt_upsampler.text2world_prompt_upsampler_inference import (
-    create_prompt_upsampler,
-    run_chat_completion,
-)
-from cosmos_predict1.diffusion.prompt_upsampler.video2world_prompt_upsampler_inference import (
-    create_vlm_prompt_upsampler,
-    prepare_dialog,
-)
-from cosmos_predict1.diffusion.prompt_upsampler.video2world_prompt_upsampler_inference import (
-    run_chat_completion as run_chat_completion_vlm,
-)
 from cosmos_predict1.diffusion.training.utils.inference_long_video import generate_video_from_batch_with_loop
 from cosmos_predict1.utils import log
 from cosmos_predict1.utils.base_world_generation_pipeline import BaseWorldGenerationPipeline
+
+
+def _text_prompt_upsampler():
+    from cosmos_predict1.diffusion.prompt_upsampler.text2world_prompt_upsampler_inference import (
+        create_prompt_upsampler,
+        run_chat_completion,
+    )
+
+    return create_prompt_upsampler, run_chat_completion
+
+
+def _video_prompt_upsampler():
+    from cosmos_predict1.diffusion.prompt_upsampler.video2world_prompt_upsampler_inference import (
+        create_vlm_prompt_upsampler,
+        prepare_dialog,
+        run_chat_completion,
+    )
+
+    return create_vlm_prompt_upsampler, prepare_dialog, run_chat_completion
 
 MODEL_NAME_DICT = {
     # text2world
@@ -168,6 +176,7 @@ class DiffusionText2WorldGenerationPipeline(BaseWorldGenerationPipeline):
             self._load_prompt_upsampler_model()
 
     def _load_prompt_upsampler_model(self):
+        create_prompt_upsampler, _ = _text_prompt_upsampler()
         self.prompt_upsampler = create_prompt_upsampler(
             checkpoint_dir=os.path.join(self.checkpoint_dir, self.prompt_upsampler_dir),
         )
@@ -206,6 +215,7 @@ class DiffusionText2WorldGenerationPipeline(BaseWorldGenerationPipeline):
         Returns:
             str: Enhanced version of the input prompt with more descriptive details
         """
+        _, run_chat_completion = _text_prompt_upsampler()
         upsampled_prompt = run_chat_completion(self.prompt_upsampler, prompt)
         log.info(f"Upsampled prompt: {upsampled_prompt}")
         return upsampled_prompt
@@ -491,6 +501,7 @@ class DiffusionVideo2WorldGenerationPipeline(DiffusionText2WorldGenerationPipeli
         Returns:
             str: Enhanced prompt incorporating visual details from the image
         """
+        _, prepare_dialog, run_chat_completion_vlm = _video_prompt_upsampler()
         dialog = prepare_dialog(image_or_video_path)
         upsampled_prompt = run_chat_completion_vlm(
             self.prompt_upsampler, dialog, max_gen_len=400, temperature=0.01, top_p=0.9, logprobs=False
@@ -499,6 +510,7 @@ class DiffusionVideo2WorldGenerationPipeline(DiffusionText2WorldGenerationPipeli
         return upsampled_prompt
 
     def _load_prompt_upsampler_model(self):
+        create_vlm_prompt_upsampler, _, _ = _video_prompt_upsampler()
         self.prompt_upsampler = create_vlm_prompt_upsampler(
             checkpoint_dir=os.path.join(self.checkpoint_dir, self.prompt_upsampler_dir),
         )
@@ -1203,6 +1215,7 @@ class DiffusionWorldInterpolatorGenerationPipeline(DiffusionVideo2WorldGeneratio
         Returns:
             str: Enhanced prompt incorporating visual details from the image
         """
+        _, prepare_dialog, run_chat_completion_vlm = _video_prompt_upsampler()
         dialog = prepare_dialog(image_or_video_path)
         upsampled_prompt = run_chat_completion_vlm(
             self.prompt_upsampler, dialog, max_gen_len=400, temperature=0.01, top_p=0.9, logprobs=False
@@ -1211,6 +1224,7 @@ class DiffusionWorldInterpolatorGenerationPipeline(DiffusionVideo2WorldGeneratio
         return upsampled_prompt
 
     def _load_prompt_upsampler_model(self):
+        create_vlm_prompt_upsampler, _, _ = _video_prompt_upsampler()
         self.prompt_upsampler = create_vlm_prompt_upsampler(
             checkpoint_dir=os.path.join(self.checkpoint_dir, self.prompt_upsampler_dir),
         )
