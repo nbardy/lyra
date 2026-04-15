@@ -441,7 +441,7 @@ class DITBuildingBlock(nn.Module):
         Returns:
             Tensor: The output tensor after processing through the configured block and adaptive normalization.
         """
-        if not self._logged_exec and os.environ.get("GFLOW_LYRA_MEM_DEBUG", "0") == "1":
+        if not self._logged_exec and os.environ.get("GFLOW_LYRA_EXEC_DEBUG", "0") == "1":
             print(
                 "[gflow_block] "
                 f"block_type={self.block_type} "

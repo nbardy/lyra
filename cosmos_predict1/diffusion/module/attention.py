@@ -38,6 +38,10 @@ except Exception:
 
 _logged_norm_impl = False
 
+
+def _gflow_exec_debug_enabled() -> bool:
+    return os.environ.get("GFLOW_LYRA_EXEC_DEBUG", "").lower() in {"1", "true", "yes", "on"}
+
 # ---------------------- Feed Forward Network -----------------------
 
 
@@ -339,7 +343,7 @@ class Attention(nn.Module):
         return q, k, v
 
     def cal_attn(self, q, k, v, mask=None):
-        if not self._logged_backend:
+        if not self._logged_backend and _gflow_exec_debug_enabled():
             print(
                 f"[gflow_attn] backend={self.backend} "
                 f"sdpa_only_flash={self.sdpa_only_flash} "
