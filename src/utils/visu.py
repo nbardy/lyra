@@ -16,8 +16,6 @@
 import torch
 import os
 from diffusers.utils import export_to_video
-import torchvision
-from torchvision.io import read_video
 import numpy as np
 import imageio
 from einops import rearrange

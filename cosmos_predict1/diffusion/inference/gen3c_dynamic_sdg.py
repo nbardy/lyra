@@ -77,6 +77,16 @@ def _log_cuda_memory(stage: str) -> None:
     )
 
 
+def _resolve_vipe_resize_hw(args: argparse.Namespace) -> tuple[int, int]:
+    if args.vipe_resize_height or args.vipe_resize_width:
+        if args.vipe_resize_height <= 0 or args.vipe_resize_width <= 0:
+            raise ValueError("--vipe_resize_height and --vipe_resize_width must be set together")
+        return (args.vipe_resize_height, args.vipe_resize_width)
+    if args.height == 704 and args.width == 1280:
+        return (720, 1280)
+    return (args.height, args.width)
+
+
 def parse_arguments() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Video to world generation demo script")
     # Add common arguments
@@ -164,6 +174,11 @@ def parse_arguments() -> argparse.Namespace:
         help="If set, save the warped images (buffer) side by side with the output video.",
     )
     parser.add_argument(
+        "--add_input_frames_guidance",
+        action="store_true",
+        help="If set, make the CFG unconditioned branch drop input-frame conditioning.",
+    )
+    parser.add_argument(
         "--vipe_path",
         type=str,
         default=None,
@@ -174,6 +189,18 @@ def parse_arguments() -> argparse.Namespace:
         type=int,
         default=0,
         help="Starting frame index within the VIPE rgb mp4 to use as the reference frame.",
+    )
+    parser.add_argument(
+        "--vipe_resize_height",
+        type=int,
+        default=0,
+        help="VIPE RGB/depth resize height before center crop. Defaults to upstream 720 for 704x1280.",
+    )
+    parser.add_argument(
+        "--vipe_resize_width",
+        type=int,
+        default=0,
+        help="VIPE RGB/depth resize width before center crop. Defaults to output width.",
     )
     parser.add_argument(
         "--filter_points_threshold",
@@ -306,6 +333,7 @@ def demo(args):
         num_video_frames=args.num_video_frames,
         seed=args.seed,
         latent_forward_chunk_size=args.latent_forward_chunk_size,
+        add_input_frames_guidance=args.add_input_frames_guidance,
     )
 
     sample_n_frames = min(pipeline.model.chunk_size, args.num_video_frames)
@@ -334,6 +362,9 @@ def demo(args):
 
         try:
             if args.vipe_path is not None:
+                vipe_resize_hw = _resolve_vipe_resize_hw(args)
+                vipe_crop_hw = (args.height, args.width)
+                log.info(f"[gflow_vipe] resize_hw={vipe_resize_hw} crop_hw={vipe_crop_hw}")
                 (
                     image_bchw_float,
                     depth_b1hw,
@@ -343,8 +374,8 @@ def demo(args):
                 ) = load_vipe_data(
                     vipe_root_or_mp4=args.vipe_path,
                     starting_frame_idx=args.vipe_starting_frame_idx,
-                    resize_hw=(args.height, args.width),
-                    crop_hw=(args.height, args.width),
+                    resize_hw=vipe_resize_hw,
+                    crop_hw=vipe_crop_hw,
                     num_frames=args.num_video_frames,
                 )
             else:
@@ -397,6 +428,14 @@ def demo(args):
         try:
             # Set the center depth to 1.0 for already scaled depth/poses, otherwise use depth to determine it
             center_depth = torch.quantile(depth_b1hw[0], 0.5) if args.center_depth_quantile else 1.0
+            center_depth_for_log = center_depth.item() if isinstance(center_depth, torch.Tensor) else center_depth
+            log.info(
+                "[gflow_camera] "
+                f"trajectory={args.trajectory} camera_rotation={args.camera_rotation} "
+                f"movement_distance={args.movement_distance} "
+                f"center_depth={center_depth_for_log:.6g} "
+                f"center_depth_quantile={args.center_depth_quantile}"
+            )
             generated_w2cs, generated_intrinsics = generate_camera_trajectory(
                 trajectory_type=args.trajectory,
                 initial_w2c=initial_cam_w2c_for_traj,

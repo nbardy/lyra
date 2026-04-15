@@ -79,7 +79,7 @@ class Provider(Dataset):
             self.data_fields.append(DataField.METRIC_DEPTH.value)
         # Load latent statistics to denormalize generated latents
         if self.is_generated_cosmos_latent:
-            self.latent_mean, self.latent_std = load_cosmos_latent_statistics(self.opt.vae_path)
+            self.latent_mean, self.latent_std = load_cosmos_latent_statistics(self.opt.vae_path, pixel_chunk_duration=self.opt.num_input_views)
         else:
             self.latent_mean, self.latent_std = None, None
         
@@ -500,6 +500,6 @@ class Provider(Dataset):
             except Exception as e:
                 count += 1
                 if count > 20:
-                    print(f"data loader error count {count}: {e}")
+                    raise RuntimeError(f"Failed to load dataset item after {count} attempts") from e
                 idx = np.random.randint(0, len(self.dataset))
         return results

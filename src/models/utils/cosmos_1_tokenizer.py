@@ -75,6 +75,8 @@ def get_cosmos_diffusion_mean_std(vae_dir: str, dtype: torch.dtype, latent_ch: i
     target_shape = [1, latent_ch, latent_chunk_duration, 1, 1]
     latent_mean = latent_mean.view(latent_ch, -1)
     latent_std = latent_std.view(latent_ch, -1)
+    latent_mean = latent_mean[:, :latent_chunk_duration]
+    latent_std = latent_std[:, :latent_chunk_duration]
     latent_mean = latent_mean.to(dtype).reshape(*target_shape)
     latent_std = latent_std.to(dtype).reshape(*target_shape)
     return latent_mean, latent_std
@@ -86,12 +88,26 @@ def denormalize_latents(model_input: torch.Tensor, latent_std: torch.Tensor, lat
         unsqueeze = True
     else:
         unsqueeze = False
-    # Use same statistics across views
-    model_input = rearrange(model_input, 'b (v t) c h w -> (b v) t c h w', v=num_input_multi_views)
-    model_input = model_input / sigma_data
-    model_input = model_input * latent_std + latent_mean
-    # Convert from generated internal cosmos (B T C H W) to cosmos-predict (B C T H W)
-    model_input = model_input.transpose(1, 2)
+    latent_channels = latent_std.shape[1]
+    if model_input.shape[1] == latent_channels:
+        # Gen3C saves Cosmos latents as B C T H W.
+        model_input = rearrange(model_input, 'b c (v t) h w -> (b v) c t h w', v=num_input_multi_views)
+        latent_t = model_input.shape[2]
+        if latent_t > latent_std.shape[2]:
+            raise ValueError(f"Latent length {latent_t} exceeds statistics length {latent_std.shape[2]}")
+        model_input = model_input / sigma_data
+        model_input = model_input * latent_std[:, :, :latent_t] + latent_mean[:, :, :latent_t]
+        model_input = model_input.transpose(1, 2)
+    elif model_input.shape[2] == latent_channels:
+        # Lyra's encoded-video path uses B T C H W.
+        model_input = rearrange(model_input, 'b (v t) c h w -> (b v) t c h w', v=num_input_multi_views)
+        latent_t = model_input.shape[1]
+        if latent_t > latent_std.shape[2]:
+            raise ValueError(f"Latent length {latent_t} exceeds statistics length {latent_std.shape[2]}")
+        model_input = model_input / sigma_data
+        model_input = model_input * latent_std[:, :, :latent_t].transpose(1, 2) + latent_mean[:, :, :latent_t].transpose(1, 2)
+    else:
+        raise ValueError(f"Cannot infer latent layout for shape {tuple(model_input.shape)} with {latent_channels} channels")
     # Reshape frames and views again in one dimension
     model_input = rearrange(model_input, '(b v) t c h w -> b (v t) c h w', v=num_input_multi_views)
     # Remove batch dimension

@@ -13,6 +13,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import os
 from typing import Optional
 
 import torch
@@ -23,6 +24,45 @@ from cosmos_predict1.diffusion.conditioner import VideoExtendCondition
 from cosmos_predict1.diffusion.model.model_t2w import DiffusionT2WModel, broadcast_condition
 from cosmos_predict1.diffusion.module.parallel import cat_outputs_cp, split_inputs_cp
 from cosmos_predict1.utils import log, misc
+
+
+def _mem_debug_enabled() -> bool:
+    return os.environ.get("GFLOW_LYRA_MEM_DEBUG", "").lower() in {"1", "true", "yes", "on"}
+
+
+def _bytes_human(value: int) -> str:
+    units = ["B", "KiB", "MiB", "GiB", "TiB"]
+    size = float(value)
+    for unit in units:
+        if size < 1024 or unit == units[-1]:
+            return f"{size:.2f}{unit}"
+        size /= 1024.0
+    return f"{value}B"
+
+
+def _tensor_bytes(value: torch.Tensor | None) -> int:
+    if not isinstance(value, torch.Tensor):
+        return 0
+    return int(value.numel() * value.element_size())
+
+
+def _log_model_state(stage: str, **fields) -> None:
+    if not _mem_debug_enabled():
+        return
+    payload = {
+        "grad_enabled": torch.is_grad_enabled(),
+        "inference_mode": torch.is_inference_mode_enabled(),
+    }
+    if torch.cuda.is_available():
+        payload.update(
+            {
+                "allocated": _bytes_human(int(torch.cuda.memory_allocated())),
+                "reserved": _bytes_human(int(torch.cuda.memory_reserved())),
+            }
+        )
+    payload.update(fields)
+    rendered = " ".join(f"{key}={value}" for key, value in payload.items())
+    log.info(f"[gflow_model] {stage} {rendered}")
 
 
 class DiffusionV2WModel(DiffusionT2WModel):
@@ -117,6 +157,18 @@ class DiffusionV2WModel(DiffusionT2WModel):
         condition, uncondition = self._get_conditions(
             data_batch, is_negative_prompt, condition_latent, num_condition_t, add_input_frames_guidance
         )
+        _log_model_state(
+            "after_get_conditions",
+            guidance=guidance,
+            use_negative_prompt=is_negative_prompt,
+            add_input_frames_guidance=add_input_frames_guidance,
+            condition_latent_shape=tuple(condition_latent.shape),
+            condition_gt_latent_shape=tuple(condition.gt_latent.shape),
+            condition_pose_shape=tuple(condition.condition_video_pose.shape),
+            condition_mask_shape=tuple(condition.condition_video_input_mask.shape),
+            condition_indicator_shape=tuple(condition.condition_video_indicator.shape),
+            condition_pose_bytes=_bytes_human(_tensor_bytes(condition.condition_video_pose)),
+        )
 
         self.scheduler.set_timesteps(num_steps)
         if n_sample is None:
@@ -128,8 +180,15 @@ class DiffusionV2WModel(DiffusionT2WModel):
             xt = split_inputs_cp(x=xt, seq_dim=2, cp_group=self.net.cp_group)
 
         use_cfg = guidance != 0
+        _log_model_state(
+            "sampling_start",
+            use_cfg=use_cfg,
+            add_input_frames_guidance=add_input_frames_guidance,
+            num_steps=num_steps,
+            state_shape=tuple(state_shape),
+        )
 
-        for t in self.scheduler.timesteps:
+        for step_index, t in enumerate(self.scheduler.timesteps):
             self.scheduler._init_step_index(t)
             sigma = self.scheduler.sigmas[self.scheduler.step_index].to(**self.tensor_kwargs)
             # Form new noise from latent
@@ -139,11 +198,35 @@ class DiffusionV2WModel(DiffusionT2WModel):
             )
             new_xt = new_xt.to(**self.tensor_kwargs)
             new_xt_scaled = self.scheduler.scale_model_input(new_xt, timestep=t)
+            if step_index == 0:
+                _log_model_state(
+                    "before_net_cond_step0",
+                    xt_shape=tuple(xt.shape),
+                    new_xt_scaled_shape=tuple(new_xt_scaled.shape),
+                    latent_shape=tuple(latent.shape),
+                    indicator_shape=tuple(indicator.shape),
+                    xt_bytes=_bytes_human(_tensor_bytes(xt)),
+                    new_xt_scaled_bytes=_bytes_human(_tensor_bytes(new_xt_scaled)),
+                )
             # Predict the noise residual
             t = t.to(**self.tensor_kwargs)
             net_output_cond = self.net(x=new_xt_scaled, timesteps=t, **condition.to_dict())
+            if step_index == 0:
+                _log_model_state(
+                    "after_net_cond_step0",
+                    net_output_cond_shape=tuple(net_output_cond.shape),
+                    net_output_cond_bytes=_bytes_human(_tensor_bytes(net_output_cond)),
+                )
             if use_cfg:
+                if step_index == 0:
+                    _log_model_state("before_net_uncond_step0")
                 net_output_uncond = self.net(x=new_xt_scaled, timesteps=t, **uncondition.to_dict())
+                if step_index == 0:
+                    _log_model_state(
+                        "after_net_uncond_step0",
+                        net_output_uncond_shape=tuple(net_output_uncond.shape),
+                        net_output_uncond_bytes=_bytes_human(_tensor_bytes(net_output_uncond)),
+                    )
                 net_output = net_output_cond + guidance * (net_output_cond - net_output_uncond)
             else:
                 net_output = net_output_cond

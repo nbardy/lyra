@@ -21,7 +21,11 @@ from einops import rearrange, repeat
 from einops.layers.torch import Rearrange
 from megatron.core import parallel_state
 from torch import nn
-from transformer_engine.pytorch.attention import apply_rotary_pos_emb
+
+try:
+    from transformer_engine.pytorch.attention.rope import apply_rotary_pos_emb
+except ImportError:  # pragma: no cover - older TE keeps the symbol on the parent module.
+    from transformer_engine.pytorch.attention import apply_rotary_pos_emb
 
 from cosmos_predict1.diffusion.module.attention import Attention, GPT2FeedForward
 from cosmos_predict1.diffusion.training.tensor_parallel import gather_along_first_dim

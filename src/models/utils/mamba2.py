@@ -27,6 +27,32 @@ from einops import rearrange, repeat
 from mamba_ssm.ops.triton.layernorm_gated import RMSNorm as RMSNormGated, LayerNorm
 from mamba_ssm.ops.triton.layer_norm import RMSNorm
 from mamba_ssm.ops.triton.ssd_combined import mamba_split_conv1d_scan_combined
+import causal_conv1d_cuda
+
+
+def _patch_causal_conv1d_fwd_compat():
+    if getattr(causal_conv1d_cuda.causal_conv1d_fwd, "_gflow_compat", False):
+        return
+
+    causal_conv1d_fwd = causal_conv1d_cuda.causal_conv1d_fwd
+
+    def causal_conv1d_fwd_compat(x, weight, bias, seq_idx, initial_states, final_states_out, silu_activation):
+        try:
+            out = causal_conv1d_fwd(x, weight, bias, seq_idx, initial_states, final_states_out, silu_activation)
+            if out is not None:
+                return out
+        except TypeError:
+            pass
+
+        out = torch.empty_like(x)
+        causal_conv1d_fwd(x, weight, bias, seq_idx, initial_states, out, final_states_out, silu_activation)
+        return out
+
+    causal_conv1d_fwd_compat._gflow_compat = True
+    causal_conv1d_cuda.causal_conv1d_fwd = causal_conv1d_fwd_compat
+
+
+_patch_causal_conv1d_fwd_compat()
 
 class Mamba2SingleScan(nn.Module):
     def __init__(

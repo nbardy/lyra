@@ -37,24 +37,66 @@ from src.models.utils.train import get_most_recent_checkpoint
 
 logger = get_logger(__name__, log_level="INFO")
 
+def _log_cuda_memory(label):
+    if not torch.cuda.is_available():
+        print(f"[gflow_lyra_mem] {label} cuda_available=False", flush=True)
+        return
+    free_bytes, total_bytes = torch.cuda.mem_get_info()
+    allocated = torch.cuda.memory_allocated()
+    reserved = torch.cuda.memory_reserved()
+    max_allocated = torch.cuda.max_memory_allocated()
+    gib = 1024 ** 3
+    print(
+        "[gflow_lyra_mem] "
+        f"{label} "
+        f"allocated={allocated / gib:.2f}GiB "
+        f"reserved={reserved / gib:.2f}GiB "
+        f"max_allocated={max_allocated / gib:.2f}GiB "
+        f"free={free_bytes / gib:.2f}GiB "
+        f"total={total_bytes / gib:.2f}GiB",
+        flush=True,
+    )
+
+def _log_tensor(label, tensor):
+    if not isinstance(tensor, torch.Tensor):
+        return
+    bytes_size = tensor.numel() * tensor.element_size()
+    print(
+        "[gflow_lyra_tensor] "
+        f"{label} "
+        f"shape={tuple(tensor.shape)} "
+        f"dtype={tensor.dtype} "
+        f"device={tensor.device} "
+        f"bytes={bytes_size / (1024 ** 2):.2f}MiB",
+        flush=True,
+    )
+
 def load_model(ckpt_path, config, weight_dtype):
     # Load model
+    print(f"[gflow_lyra_decode] load_model_start ckpt_path={ckpt_path}", flush=True)
+    _log_cuda_memory("load_model_start")
     distributed_state = PartialState()
     device = distributed_state.device
     vae = load_vae(config.vae_backbone, config.vae_path)
+    _log_cuda_memory("after_vae_init")
     transformer = LatentRecon(
         config
     )
+    _log_cuda_memory("after_transformer_init")
 
     # Load ckpt
+    print("[gflow_lyra_decode] torch_load_checkpoint_start", flush=True)
     data = torch.load(ckpt_path)
+    print("[gflow_lyra_decode] torch_load_checkpoint_done", flush=True)
     transformer.load_state_dict(data["module"])
+    _log_cuda_memory("after_state_dict_load")
 
     # Cast model
     transformer.to(device=device, dtype=weight_dtype)
     vae.to(device=device, dtype=weight_dtype)
     transformer.eval()
     vae.eval()
+    _log_cuda_memory("after_model_to_device")
     return transformer, vae, distributed_state
 
 def main(
@@ -179,8 +221,10 @@ def main_single(
 
     # Get data loader and model
     train_dataloader, test_dataloader = get_multi_dataloader(main_config)
+    print("[gflow_lyra_decode] dataloaders_ready", flush=True)
     if transformer is None and vae is None and distributed_state is None:
         transformer, vae, distributed_state = load_model(ckpt_path, main_config, weight_dtype)
+    _log_cuda_memory("after_load_model")
     
     # Set up for grid visualization
     step_test_sum = 0
@@ -200,6 +244,7 @@ def main_single(
     
     # Loop over test set
     for idx, batch_test in tqdm(enumerate(test_dataloader)):
+        print(f"[gflow_lyra_decode] batch_start idx={idx}", flush=True)
         
         # Skip based on filter list
         batch_file_name = batch_test['file_name']
@@ -235,6 +280,7 @@ def main_single(
             # Do rendering with full precision
             if batch_k not in ['intrinsics_input', 'c2ws_input', 'cam_view', 'intrinsics', 'file_name']:
                 batch_test[batch_k] = batch_test[batch_k].to(weight_dtype)
+        _log_cuda_memory(f"after_batch_to_device_{idx}")
         
         # Compute plucker with float64 to match old cpu results
         if main_config.compute_plucker_cuda:
@@ -267,18 +313,57 @@ def main_single(
             else:
                 model_input = encode_multi_view_video(vae, video, num_input_multi_views, main_config.vae_backbone)
             batch_test['images_input_embed'] = model_input
+        _log_tensor(f"model_input_{idx}", model_input)
+        _log_cuda_memory(f"after_model_input_{idx}")
         if main_config.time_embedding_vae:
             batch_test = encode_latent_time_vae(batch_test, lambda x: encode_video(vae, x, main_config.vae_backbone), main_config.img_size)
+            _log_cuda_memory(f"after_time_embedding_vae_{idx}")
         if main_config.plucker_embedding_vae:
             batch_test = encode_plucker_vae(batch_test, lambda x: encode_multi_view_video(vae, x, num_input_multi_views, main_config.vae_backbone))
+            _log_cuda_memory(f"after_plucker_embedding_vae_{idx}")
+
+        if config.get("gflow_gaussians_only", False):
+            print(f"[gflow_lyra_decode] forward_gaussians_start idx={idx}", flush=True)
+            with torch.no_grad():
+                gaussians, gaussians_mask = transformer.forward_gaussians(
+                    batch_test['images_input_embed'],
+                    batch_test['plucker_embedding'],
+                    batch_test['rays_os'],
+                    batch_test['rays_ds'],
+                    time_embeddings=batch_test['time_embeddings'],
+                    num_input_multi_views=num_input_multi_views,
+                )
+            _log_cuda_memory(f"after_forward_gaussians_{idx}")
+            _log_tensor(f"gaussians_{idx}", gaussians)
+
+            if config.save_gaussians:
+                out_dir_gaussians = os.path.join(outdir, 'gaussians')
+                os.makedirs(out_dir_gaussians, exist_ok=True)
+                path_gaussians = os.path.join(out_dir_gaussians, f'gaussians_{idx}.ply')
+                save_ply(gaussians, path_gaussians, scale_factor=gaussians_scale_factor)
+                print(f"[gflow_lyra_decode] saved_gaussians path={path_gaussians}", flush=True)
+            if config.save_gaussians_orig:
+                out_dir_gaussians_orig = os.path.join(outdir, 'gaussians_orig')
+                os.makedirs(out_dir_gaussians_orig, exist_ok=True)
+                path_gaussians_orig = os.path.join(out_dir_gaussians_orig, f'gaussians_{idx}.ply')
+                save_ply_orig(gaussians, path_gaussians_orig, scale_factor=gaussians_scale_factor)
+                print(f"[gflow_lyra_decode] saved_gaussians_orig path={path_gaussians_orig}", flush=True)
+
+            write_dict_to_json(meta_data_sample, meta_data_out_path)
+            tqdm.write(f"Saved batch index {idx} to {outdir}")
+            continue
         
         # Reconstruct latents and render from 3DGS
+        print(f"[gflow_lyra_decode] transformer_forward_start idx={idx}", flush=True)
         with torch.no_grad():
             model_output = transformer(batch_test)
+        _log_cuda_memory(f"after_transformer_forward_{idx}")
+        _log_tensor(f"gaussians_{idx}", model_output.get('gaussians'))
         
         # Get RGB and depth from 3DGS
         pred_images = model_output['images_pred'].cpu()
         pred_depths = create_depth_visu(model_output['depths_pred']).cpu()
+        _log_cuda_memory(f"after_outputs_to_cpu_{idx}")
         if 'depths_output' in batch_test:
             gt_depths = create_depth_visu(batch_test['depths_output'].to(pred_depths.dtype)).cpu()
         else:
@@ -299,6 +384,7 @@ def main_single(
             os.makedirs(out_dir_gaussians, exist_ok=True)
             path_gaussians = os.path.join(out_dir_gaussians, f'gaussians_{idx}.ply')
             save_ply(model_output['gaussians'], path_gaussians, scale_factor=gaussians_scale_factor)
+            print(f"[gflow_lyra_decode] saved_gaussians path={path_gaussians}", flush=True)
         
         # Gaussians export following original ply format (used for USDZ with Isaac)
         if config.save_gaussians_orig:

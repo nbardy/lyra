@@ -18,17 +18,25 @@ from typing import List, Optional
 
 import numpy as np
 import torch
+import torch.nn.functional as F
 import transformer_engine as te
 from einops import rearrange
 from torch import nn
 from torch.nn.attention import SDPBackend, sdpa_kernel
 from torch.utils.checkpoint import checkpoint
-from transformer_engine.pytorch.attention import DotProductAttention, apply_rotary_pos_emb
+from transformer_engine.pytorch.attention import DotProductAttention
+
+try:
+    from transformer_engine.pytorch.attention.rope import apply_rotary_pos_emb
+except ImportError:  # pragma: no cover - older TE keeps the symbol on the parent module.
+    from transformer_engine.pytorch.attention import apply_rotary_pos_emb
 
 try:
     from flash_attn.cute import flash_attn_func as flash_attn4_func
 except Exception:
     flash_attn4_func = None
+
+_logged_norm_impl = False
 
 # ---------------------- Feed Forward Network -----------------------
 
@@ -105,7 +113,10 @@ class GPT2FeedForward(FeedForward):
             x = self.layer2(x)
             return x
 
-        x = checkpoint(activation_layer2_forward, x, use_reentrant=False)
+        if torch.is_grad_enabled() and x.requires_grad:
+            x = checkpoint(activation_layer2_forward, x, use_reentrant=False)
+        else:
+            x = activation_layer2_forward(x)
         return x
 
 
@@ -132,12 +143,30 @@ def normalize(x: torch.Tensor, dim: Optional[List[int]] = None, eps: float = 0) 
 
 
 def get_normalization(name: str, channels: int):
+    global _logged_norm_impl
     if name == "I":
         return nn.Identity()
     elif name == "R":
+        disable_te_norm = os.environ.get("GFLOW_GEN3C_DISABLE_TE_NORM", "0") == "1"
+        if not _logged_norm_impl:
+            impl = "torch" if disable_te_norm else "transformer_engine"
+            print(f"[gflow_norm] rmsnorm_impl={impl}")
+            _logged_norm_impl = True
+        if disable_te_norm:
+            return _TorchRMSNorm(channels, eps=1e-6)
         return te.pytorch.RMSNorm(channels, eps=1e-6)
     else:
         raise ValueError(f"Normalization {name} not found")
+
+
+class _TorchRMSNorm(nn.Module):
+    def __init__(self, dim: int, eps: float = 1e-6):
+        super().__init__()
+        self.weight = nn.Parameter(torch.ones(dim))
+        self.eps = eps
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return F.rms_norm(x, self.weight.shape, self.weight, eps=self.eps)
 
 
 class BaseAttentionOp(nn.Module):
@@ -314,7 +343,11 @@ class Attention(nn.Module):
             print(
                 f"[gflow_attn] backend={self.backend} "
                 f"sdpa_only_flash={self.sdpa_only_flash} "
-                f"q_shape={tuple(q.shape)}"
+                f"q_shape={tuple(q.shape)} "
+                f"dtype={q.dtype} "
+                f"requires_grad={q.requires_grad} "
+                f"grad_enabled={torch.is_grad_enabled()} "
+                f"inference_mode={torch.is_inference_mode_enabled()}"
             )
             self._logged_backend = True
         if self.backend == "transformer-engine":
@@ -347,12 +380,16 @@ class Attention(nn.Module):
                 v = rearrange(v, "s b h d -> b s h d")
             elif self.qkv_format != "bshd":
                 raise ValueError(f"Unsupported qkv_format for flash-attn-4 backend: {self.qkv_format}")
-            out = flash_attn4_func(q, k, v, causal=False)
+            attn_out = flash_attn4_func(q, k, v, causal=False)
+            # flash_attn.cute returns the attention tensor plus auxiliary outputs
+            # such as softmax_lse. Lyra only needs the tensor here.
+            if isinstance(attn_out, (tuple, list)):
+                attn_out, *_ = attn_out
             if self.qkv_format == "sbhd":
-                out = rearrange(out, "b s h d -> s b (h d)")
+                attn_out = rearrange(attn_out, "b s h d -> s b (h d)")
             else:
-                out = rearrange(out, "b s h d -> b s (h d)")
-            return self.to_out(out)
+                attn_out = rearrange(attn_out, "b s h d -> b s (h d)")
+            return self.to_out(attn_out)
         else:
             raise ValueError(f"Backend {self.backend} not found")
 

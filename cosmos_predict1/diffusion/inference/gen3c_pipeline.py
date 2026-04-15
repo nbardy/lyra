@@ -18,7 +18,12 @@ from typing import Any, Optional
 
 import torch
 
-from cosmos_predict1.diffusion.inference.inference_utils import compute_num_latent_frames, get_video_batch, load_model_by_config
+from cosmos_predict1.diffusion.inference.inference_utils import (
+    compute_num_latent_frames,
+    get_video_batch,
+    load_model_by_config,
+    prepare_data_batch,
+)
 from cosmos_predict1.diffusion.model.model_gen3c import DiffusionGen3CModel
 from cosmos_predict1.diffusion.inference.world_generation_pipeline import DiffusionVideo2WorldGenerationPipeline
 from cosmos_predict1.utils import log
@@ -69,6 +74,27 @@ def _log_tensor(stage: str, name: str, value: Any) -> None:
         f"bytes={_bytes_human(_tensor_bytes(value))}"
     )
 
+
+def _log_exec_state(stage: str, model: Any) -> None:
+    if not _mem_debug_enabled():
+        return
+    param_count = 0
+    grad_param_count = 0
+    for param in model.parameters():
+        param_count += 1
+        if param.requires_grad:
+            grad_param_count += 1
+    net = getattr(model, "net", None)
+    log.info(
+        "[gflow_exec] "
+        f"{stage} "
+        f"grad_enabled={torch.is_grad_enabled()} "
+        f"inference_mode={torch.is_inference_mode_enabled()} "
+        f"model_training={getattr(model, 'training', 'n/a')} "
+        f"net_training={getattr(net, 'training', 'n/a')} "
+        f"grad_params={grad_param_count}/{param_count}"
+    )
+
 class Gen3cPipeline(DiffusionVideo2WorldGenerationPipeline):
     def __init__(
         self,
@@ -95,6 +121,7 @@ class Gen3cPipeline(DiffusionVideo2WorldGenerationPipeline):
         num_video_frames: int = 121,
         seed: int = 0,
         latent_forward_chunk_size: int = 0,
+        add_input_frames_guidance: bool = False,
     ):
         """Initialize diffusion world generation pipeline.
 
@@ -123,6 +150,7 @@ class Gen3cPipeline(DiffusionVideo2WorldGenerationPipeline):
         self.model_config_name = model_config_name
         self.attention_backend = attention_backend
         self.latent_forward_chunk_size = latent_forward_chunk_size
+        self.add_input_frames_guidance = add_input_frames_guidance
         super().__init__(
             inference_type=inference_type,
             checkpoint_dir=checkpoint_dir,
@@ -174,6 +202,7 @@ class Gen3cPipeline(DiffusionVideo2WorldGenerationPipeline):
                 config_file="cosmos_predict1/diffusion/config/config.py",
                 model_class=DiffusionGen3CModel,
             )
+            self.model.eval().requires_grad_(False)
         finally:
             if previous_backend is None:
                 os.environ.pop("GFLOW_GEN3C_ATTN_BACKEND", None)
@@ -303,6 +332,7 @@ class Gen3cPipeline(DiffusionVideo2WorldGenerationPipeline):
             fps=self.fps,
             num_video_frames=self.num_video_frames,
         )
+        tokenizer_timing = self._tokenizer_timing_metadata()
         num_of_latent_condition = compute_num_latent_frames(self.model, self.num_input_frames)
         data_batch["condition_video_pose_latent"] = self.model.encode_warped_frames(
             rendered_warp_images,
@@ -342,6 +372,7 @@ class Gen3cPipeline(DiffusionVideo2WorldGenerationPipeline):
                     negative_prompt_embedding=negative_prompt_embedding,
                     condition_video_pose_latent=data_batch["condition_video_pose_latent"],
                     num_of_latent_condition=num_of_latent_condition,
+                    tokenizer_timing=tokenizer_timing,
                 )
             else:
                 sample = self._run_model(
@@ -377,6 +408,33 @@ class Gen3cPipeline(DiffusionVideo2WorldGenerationPipeline):
             out_dict["latents"] = latents
         return out_dict
 
+    def _tokenizer_timing_metadata(self) -> dict[str, Any]:
+        video_vae = self.model.tokenizer.video_vae
+        return {
+            "pixel_chunk_duration": int(video_vae.pixel_chunk_duration),
+            "latent_chunk_duration": int(video_vae.latent_chunk_duration),
+            "temporal_compression_factor": int(video_vae.temporal_compression_factor),
+            "is_casual": bool(getattr(video_vae, "is_casual", True)),
+        }
+
+    def _pixel_frames_from_latent_frames(self, num_latent_frames: int, tokenizer_timing: dict[str, Any]) -> int:
+        if num_latent_frames == 1:
+            return 1
+        temporal_compression_factor = int(tokenizer_timing["temporal_compression_factor"])
+        if not bool(tokenizer_timing["is_casual"]):
+            return num_latent_frames * temporal_compression_factor
+
+        latent_chunk_duration = int(tokenizer_timing["latent_chunk_duration"])
+        pixel_chunk_duration = int(tokenizer_timing["pixel_chunk_duration"])
+        full_chunks = num_latent_frames // latent_chunk_duration
+        remainder = num_latent_frames % latent_chunk_duration
+        num_pixel_frames = full_chunks * pixel_chunk_duration
+        if remainder == 1:
+            num_pixel_frames += 1
+        elif remainder > 1:
+            num_pixel_frames += 1 + (remainder - 1) * temporal_compression_factor
+        return num_pixel_frames
+
     def _run_model_chunked(
         self,
         *,
@@ -385,6 +443,7 @@ class Gen3cPipeline(DiffusionVideo2WorldGenerationPipeline):
         negative_prompt_embedding: Optional[torch.Tensor],
         condition_video_pose_latent: torch.Tensor,
         num_of_latent_condition: int,
+        tokenizer_timing: dict[str, Any],
     ) -> torch.Tensor:
         total_latent_t = int(condition_video_pose_latent.shape[2])
         chunk_latent_t = int(self.latent_forward_chunk_size)
@@ -401,17 +460,33 @@ class Gen3cPipeline(DiffusionVideo2WorldGenerationPipeline):
         )
         for chunk_index, start in enumerate(range(0, total_latent_t, chunk_latent_t)):
             end = start + chunk_latent_t
-            chunk_num_video_frames = self.model.tokenizer.video_vae.get_pixel_num_frames(chunk_latent_t)
-            chunk_batch, chunk_state_shape = get_video_batch(
-                model=self.model,
-                prompt_embedding=prompt_embedding,
-                negative_prompt_embedding=negative_prompt_embedding,
+            chunk_num_video_frames = self._pixel_frames_from_latent_frames(chunk_latent_t, tokenizer_timing)
+            chunk_batch = prepare_data_batch(
                 height=self.height,
                 width=self.width,
+                num_frames=chunk_num_video_frames,
                 fps=self.fps,
-                num_video_frames=chunk_num_video_frames,
+                prompt_embedding=prompt_embedding,
+                negative_prompt_embedding=negative_prompt_embedding,
+            )
+            chunk_state_shape = [
+                int(condition_latent.shape[1]),
+                chunk_latent_t,
+                int(condition_latent.shape[3]),
+                int(condition_latent.shape[4]),
+            ]
+            if condition_latent.shape[2] >= total_latent_t:
+                chunk_condition_latent = condition_latent[:, :, start:end].contiguous()
+            else:
+                chunk_condition_latent = condition_latent
+            remaining_condition_t = max(0, int(num_of_latent_condition) - start)
+            chunk_num_condition_t = min(
+                remaining_condition_t,
+                chunk_latent_t,
+                int(chunk_condition_latent.shape[2]),
             )
             chunk_batch["condition_video_pose_latent"] = condition_video_pose_latent[:, :, start:end].contiguous()
+            _log_tensor("chunked", f"condition_latent_{chunk_index}", chunk_condition_latent)
             _log_tensor("chunked", f"condition_video_pose_latent_{chunk_index}", chunk_batch["condition_video_pose_latent"])
             _log_cuda_memory(
                 "before_run_model_chunk",
@@ -419,12 +494,13 @@ class Gen3cPipeline(DiffusionVideo2WorldGenerationPipeline):
                 chunk_start=start,
                 chunk_end=end,
                 chunk_num_video_frames=chunk_num_video_frames,
+                chunk_num_condition_t=chunk_num_condition_t,
             )
             chunk_sample = self._run_model(
-                condition_latent,
+                chunk_condition_latent,
                 chunk_batch,
                 chunk_state_shape,
-                num_of_latent_condition,
+                chunk_num_condition_t,
             )
             sample_chunks.append(chunk_sample.cpu())
             del chunk_sample
@@ -459,16 +535,20 @@ class Gen3cPipeline(DiffusionVideo2WorldGenerationPipeline):
                 dim=2,
             ).contiguous()
 
-        video = self.model.generate_samples_from_batch(
-            data_batch,
-            guidance=self.guidance,
-            state_shape=state_shape,
-            num_steps=self.num_steps,
-            is_negative_prompt=True,
-            seed=self.seed,
-            condition_latent=condition_latent,
-            num_condition_t=num_of_latent_condition,
-            condition_augment_sigma=0.001,
-        )
+        _log_exec_state("before_generate_samples", self.model)
+        with torch.inference_mode():
+            video = self.model.generate_samples_from_batch(
+                data_batch,
+                guidance=self.guidance,
+                state_shape=state_shape,
+                num_steps=self.num_steps,
+                is_negative_prompt=True,
+                seed=self.seed,
+                condition_latent=condition_latent,
+                num_condition_t=num_of_latent_condition,
+                condition_augment_sigma=0.001,
+                add_input_frames_guidance=self.add_input_frames_guidance,
+            )
+        _log_exec_state("after_generate_samples", self.model)
 
         return video

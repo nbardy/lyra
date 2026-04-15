@@ -14,6 +14,7 @@
 # limitations under the License.
 
 import math
+import os
 from typing import Optional
 
 import numpy as np
@@ -415,6 +416,7 @@ class DITBuildingBlock(nn.Module):
             )
         else:
             self.adaLN_modulation = nn.Sequential(nn.SiLU(), nn.Linear(x_dim, self.n_adaln_chunks * x_dim, bias=False))
+        self._logged_exec = False
 
     def forward(
         self,
@@ -439,6 +441,18 @@ class DITBuildingBlock(nn.Module):
         Returns:
             Tensor: The output tensor after processing through the configured block and adaptive normalization.
         """
+        if not self._logged_exec and os.environ.get("GFLOW_LYRA_MEM_DEBUG", "0") == "1":
+            print(
+                "[gflow_block] "
+                f"block_type={self.block_type} "
+                f"x_shape={tuple(x.shape)} "
+                f"x_dtype={x.dtype} "
+                f"x_requires_grad={x.requires_grad} "
+                f"grad_enabled={torch.is_grad_enabled()} "
+                f"inference_mode={torch.is_inference_mode_enabled()} "
+                f"training={self.training}"
+            )
+            self._logged_exec = True
         if self.use_adaln_lora:
             shift_B_D, scale_B_D, gate_B_D = (self.adaLN_modulation(emb_B_D) + adaln_lora_B_3D).chunk(
                 self.n_adaln_chunks, dim=1

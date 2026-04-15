@@ -21,7 +21,10 @@ from itertools import repeat
 import collections.abc
 from einops import rearrange
 
-from flash_attn import flash_attn_func
+try:
+    from flash_attn.cute import flash_attn_func
+except ImportError:
+    from flash_attn import flash_attn_func
 
 try:
     # Needed since changing args to function causes recompiles
@@ -34,6 +37,12 @@ except:
 from timm.models.layers import DropPath, to_2tuple, trunc_normal_
 import math
 from functools import partial
+
+
+def _unwrap_flash_attn_output(attn_out):
+    if isinstance(attn_out, (tuple, list)):
+        return attn_out[0]
+    return attn_out
 
 def _ntuple(n):
     def parse(x):
@@ -243,7 +252,7 @@ class MemEffAttentionFlash(Attention):
             q = self.q_norm(q).to(v.dtype)
             k = self.k_norm(k).to(v.dtype)
 
-        x = flash_attn_func(q, k, v)
+        x = _unwrap_flash_attn_output(flash_attn_func(q, k, v))
 
         x = x.reshape([B, N, C])
 
@@ -264,7 +273,7 @@ class MemEffCrossAttentionFlash(CrossAttention):
         if self.use_qk_norm:
             q = self.q_norm(q).to(v.dtype)
             k = self.k_norm(k).to(v.dtype)
-        x = flash_attn_func(q, k, v)
+        x = _unwrap_flash_attn_output(flash_attn_func(q, k, v))
         x = x.reshape([B, N, C])
         x = self.proj(x)
         x = self.proj_drop(x)

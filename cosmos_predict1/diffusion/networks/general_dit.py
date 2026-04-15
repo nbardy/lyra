@@ -17,6 +17,7 @@
 A general implementation of adaln-modulated VIT-like~(DiT) transformer for video processing.
 """
 
+import os
 from typing import List, Optional, Tuple
 
 import torch
@@ -36,6 +37,26 @@ from cosmos_predict1.diffusion.module.blocks import (
 )
 from cosmos_predict1.diffusion.module.position_embedding import LearnablePosEmbAxis, VideoRopePosition3DEmb
 from cosmos_predict1.utils import log
+
+
+def _mem_debug_enabled() -> bool:
+    return os.environ.get("GFLOW_LYRA_MEM_DEBUG", "").lower() in {"1", "true", "yes", "on"}
+
+
+def _bytes_human(value: int) -> str:
+    units = ["B", "KiB", "MiB", "GiB", "TiB"]
+    size = float(value)
+    for unit in units:
+        if size < 1024 or unit == units[-1]:
+            return f"{size:.2f}{unit}"
+        size /= 1024.0
+    return f"{value}B"
+
+
+def _tensor_bytes(value: torch.Tensor | None) -> int:
+    if not isinstance(value, torch.Tensor):
+        return 0
+    return int(value.numel() * value.element_size())
 
 
 class GeneralDIT(nn.Module):
@@ -434,6 +455,17 @@ class GeneralDIT(nn.Module):
             "original_shape": original_shape,
             "extra_pos_emb_B_T_H_W_D_or_T_H_W_B_D": extra_pos_emb_B_T_H_W_D_or_T_H_W_B_D,
         }
+        if _mem_debug_enabled() and not getattr(self, "_logged_forward_before_blocks", False):
+            log.info(
+                "[gflow_dit] "
+                f"x_shape={tuple(x.shape)} "
+                f"x_dtype={x.dtype} "
+                f"x_bytes={_bytes_human(_tensor_bytes(x))} "
+                f"rope_shape={None if rope_emb_L_1_1_D is None else tuple(rope_emb_L_1_1_D.shape)} "
+                f"crossattn_shape={tuple(crossattn_emb.shape)} "
+                f"crossattn_bytes={_bytes_human(_tensor_bytes(crossattn_emb))}"
+            )
+            self._logged_forward_before_blocks = True
         return output
 
     def forward(
